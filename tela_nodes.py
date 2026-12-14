@@ -52,6 +52,25 @@ def _json_request(url, method="GET", payload=None, timeout=600, retry_budget_s=0
     return json.loads(data.decode("utf-8"))
 
 
+def _post_payload(url, payload, timeout=600):
+    # tela serve rejects some options depending on protocol (e.g. `quant`/`model` are not allowed over HTTP).
+    # When it 400s naming the offending param, drop it and retry instead of killing the run.
+    while True:
+        try:
+            return _json_request(url, method="POST", payload=payload, timeout=timeout)
+        except RuntimeError as exc:
+            msg = str(exc)
+            param = None
+            try:
+                param = ((json.loads(msg.split("400: ", 1)[1]) or {}).get("error") or {}).get("param")
+            except Exception:
+                pass
+            if not (msg.startswith("tela serve HTTP 400") and param and param in payload):
+                raise
+            payload.pop(param)
+            print(f"tela serve rejected option {param!r} over HTTP — dropped it and retried")
+
+
 def _delete_video_job(base, job_id):
     try:
         _http_request(f"{base}/v1/videos/{job_id}", method="DELETE", timeout=10)
@@ -374,7 +393,7 @@ class TelaImageRender:
             endpoint = "/v1/images/edits"
         elif len(refs) > 1:
             payload["refs"] = refs
-        resp = _json_request(base + endpoint, method="POST", payload=payload)
+        resp = _post_payload(base + endpoint, payload)
         png_bytes = base64.b64decode(resp["data"][0]["b64_json"])
         return (_png_bytes_to_tensor(png_bytes),)
 
@@ -530,7 +549,7 @@ class TelaVideoRender:
         if frames is not None and int(frames) >= 0:
             payload["frames"] = int(frames)
 
-        job = _json_request(base + "/v1/videos", method="POST", payload=payload)
+        job = _post_payload(base + "/v1/videos", payload)
         job_id = job["id"]
         while job.get("status") in ("queued", "in_progress"):
             time.sleep(float(poll_interval_s))
