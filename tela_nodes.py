@@ -52,23 +52,68 @@ def _json_request(url, method="GET", payload=None, timeout=600, retry_budget_s=0
     return json.loads(data.decode("utf-8"))
 
 
+def _lora_choices():
+    try:
+        import folder_paths
+        names = folder_paths.get_filename_list("loras")
+    except Exception:
+        names = []
+    return ["(startup default)", "none"] + names
+
+
+def _lora_options(lora, lora_strength, extra_options):
+    """Per-request tela LoRA/sampler overrides via the serve `options` channel
+    (tela docs: startup --lora persists unless `lora=none` comes first).
+    extra_options = whitespace-separated key=value tokens (sampler=...,
+    knots=..., shift=...) forwarded verbatim."""
+    opts = []
+    l = (lora or "").strip()
+    if l and l != "(startup default)":
+        opts.append("lora=none")
+        if l.lower() != "none":
+            opts.append(f"lora={l}:{float(lora_strength):g}:fold")
+    opts.extend(t for t in (extra_options or "").split() if t)
+    return opts
+
+
 def _post_payload(url, payload, timeout=600):
-    # tela serve rejects some options depending on protocol (e.g. `quant`/`model` are not allowed over HTTP).
-    # When it 400s naming the offending param, drop it and retry instead of killing the run.
+    # tela serve rejects some options over HTTP (quant/lora/model depending on build). The 400 names the
+    # offending key in its message; drop just that token (from payload["options"] or top level) and retry.
+    import re as _re
+
     while True:
         try:
             return _json_request(url, method="POST", payload=payload, timeout=timeout)
         except RuntimeError as exc:
             msg = str(exc)
-            param = None
+            name = None
+            body = {}
             try:
-                param = ((json.loads(msg.split("400: ", 1)[1]) or {}).get("error") or {}).get("param")
+                body = json.loads(msg.split("400: ", 1)[1])
             except Exception:
                 pass
-            if not (msg.startswith("tela serve HTTP 400") and param and param in payload):
+            m = _re.search(r"(?:option|unknown option) '([^']+)' is not allowed", msg)
+            if not m:
+                m = _re.search(r"unknown option '([^']+)'", msg)
+            if m:
+                name = m.group(1)
+            if not (msg.startswith("tela serve HTTP 400")):
                 raise
-            payload.pop(param)
-            print(f"tela serve rejected option {param!r} over HTTP — dropped it and retried")
+            opts = payload.get("options")
+            if name and isinstance(opts, list):
+                kept = [o for o in opts if o.split("=", 1)[0].strip() != name]
+                if kept != opts:
+                    payload["options"] = kept or None
+                    if not kept:
+                        payload.pop("options")
+                    print(f"tela serve rejected option {name!r} over HTTP — dropped that token, retrying")
+                    continue
+            param = body.get("error", {}).get("param") if isinstance(body, dict) else None
+            if param and param in payload and param != "options":
+                payload.pop(param)
+                print(f"tela serve rejected field {param!r} over HTTP — dropped it, retrying")
+                continue
+            raise
 
 
 def _delete_video_job(base, job_id):
@@ -365,6 +410,9 @@ class TelaImageRender:
             "optional": {
                 "model": ("STRING", {"default": ""}),
                 "quant": ("STRING", {"default": ""}),
+                "lora": (_lora_choices(), {"default": "(startup default)", "tooltip": "Per-request tela LoRA loaded by tela serve (from models/loras; restart ComfyUI to rescan). Selection replaces any startup --lora (sends lora=none first). 'none' = run bare."}),
+                "lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "extra_options": ("STRING", {"default": "", "tooltip": "Whitespace-separated tela overrides passed to serve options, e.g. sampler=euler shift=6/3 knots=1.4,1.1,0.8,0.4. Turbo-LoRA recipe for the undistilled ref2va base: Pika 6-step / anyflow2 4-step loras + steps=6/4."}),
                 "ref_image": ("IMAGE", {"tooltip": "Reference image(s). Batch N frames = <Picture 1..N>."}),
                 "ref_paths": ("STRING", {"multiline": True, "default": "", "tooltip": "One ref per line: local path (suffix like :0.92mp allowed) or data:/http: URI. Appended after ref_image batch. Reference as <Picture N> in the prompt."}),
             },
@@ -375,7 +423,7 @@ class TelaImageRender:
     FUNCTION = "render"
     CATEGORY = "tela"
 
-    def render(self, server_url, prompt, width, height, seed, steps, cfg, model="", quant="", ref_image=None, ref_paths=""):
+    def render(self, server_url, prompt, width, height, seed, steps, cfg, model="", quant="", lora="", lora_strength=1.0, extra_options="", ref_image=None, ref_paths=""):
         base = server_url.rstrip("/")
         payload = {"prompt": prompt, "size": f"{int(width)}x{int(height)}", "seed": int(seed), "response_format": "b64_json"}
         if steps > 0:
@@ -386,6 +434,9 @@ class TelaImageRender:
             payload["model"] = model.strip()
         if quant.strip():
             payload["quant"] = quant.strip()
+        opts = _lora_options(lora, lora_strength, extra_options)
+        if opts:
+            payload["options"] = opts
         refs = _collect_refs(ref_image, ref_paths)
         endpoint = "/v1/images/generations"
         if len(refs) == 1:
@@ -414,6 +465,9 @@ class TelaVideoRender:
             "optional": {
                 "model": ("STRING", {"default": ""}),
                 "quant": ("STRING", {"default": ""}),
+                "lora": (_lora_choices(), {"default": "(startup default)", "tooltip": "Per-request tela LoRA loaded by tela serve (from models/loras; restart ComfyUI to rescan). Selection replaces any startup --lora (sends lora=none first). 'none' = run bare."}),
+                "lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "extra_options": ("STRING", {"default": "", "tooltip": "Whitespace-separated tela overrides passed to serve options, e.g. sampler=euler shift=6/3 knots=1.4,1.1,0.8,0.4. Turbo-LoRA recipe for the undistilled ref2va base: Pika 6-step / anyflow2 4-step loras + steps=6/4."}),
                 "steps": ("INT", {"default": 0, "min": 0, "max": 100}),
                 "cfg": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 20.0, "step": 0.1}),
                 "poll_interval_s": ("FLOAT", {"default": 0.5, "min": 0.1, "max": 10.0, "step": 0.1}),
@@ -445,7 +499,7 @@ class TelaVideoRender:
     OUTPUT_NODE = True
     CATEGORY = "tela"
 
-    def render(self, server_url, prompt, width, height, frames, seed, audio, model="", quant="",
+    def render(self, server_url, prompt, width, height, frames, seed, audio, model="", quant="", lora="", lora_strength=1.0, extra_options="",
                steps=0, cfg=0.0, poll_interval_s=0.5, output_path="", ref_image=None, ref_paths="",
                audio_in=None, audio_paths="", keep_canvas_audio="false",
                latent=None, vae=None,
@@ -461,6 +515,9 @@ class TelaVideoRender:
             payload["model"] = model.strip()
         if quant.strip():
             payload["quant"] = quant.strip()
+        opts = _lora_options(lora, lora_strength, extra_options)
+        if opts:
+            payload["options"] = opts
         refs = _collect_refs(ref_image, ref_paths)
         audio_refs = [_audio_obj_to_wav_data_uri(audio_in)] if audio_in is not None else []
         audio_refs += [u for u in (_ref_entry_to_data_uri(l, "audio_paths") for l in (audio_paths or "").replace(";", "\n").splitlines()) if u]
