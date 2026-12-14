@@ -106,7 +106,7 @@ def _guess_mime(path):
     return "image/png"
 
 
-def _ref_entry_to_data_uri(entry):
+def _ref_entry_to_data_uri(entry, field="ref_paths"):
     """One `--ref` entry: local path (optionally with :0.92mp-style suffix) or data:/http(s): URI."""
     entry = entry.strip()
     if not entry:
@@ -119,7 +119,13 @@ def _ref_entry_to_data_uri(entry):
         path, suffix = m[0], ":" + m[1]
     path = path.replace("\\", "/")
     if not os.path.isfile(path):
-        raise RuntimeError(f"tela ref: file not found: {path}")
+        if not os.path.splitext(path)[1] and "/" not in path and "\\" not in path:
+            raise RuntimeError(
+                f"tela {field}: {path!r} is not a file — plain text in this field is taken as a "
+                f"file path (ComfyUI input dir or absolute); leave it empty when the media comes "
+                f"from a connected input port"
+            )
+        raise RuntimeError(f"tela {field}: file not found: {path}")
     with open(path, "rb") as fp:
         uri = f"data:{_guess_mime(path)};base64," + base64.b64encode(fp.read()).decode("ascii")
     return uri + suffix  # suffix after data-URI: ignored if unsupported, honored if parsed
@@ -397,7 +403,7 @@ class TelaVideoRender:
             payload["quant"] = quant.strip()
         refs = _collect_refs(ref_image, ref_paths)
         audio_refs = [_audio_obj_to_wav_data_uri(audio_in)] if audio_in is not None else []
-        audio_refs += [u for u in (_ref_entry_to_data_uri(l) for l in (audio_paths or "").replace(";", "\n").splitlines()) if u]
+        audio_refs += [u for u in (_ref_entry_to_data_uri(l, "audio_paths") for l in (audio_paths or "").replace(";", "\n").splitlines()) if u]
         if audio_refs:
             payload["refs"] = refs + audio_refs
         elif len(refs) == 1:
