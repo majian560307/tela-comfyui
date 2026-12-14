@@ -222,6 +222,47 @@ def _count_video_frames(path):
     return int(tail.split("fps")[0].strip()) if "fps" in tail[:20] else 0
 
 
+def _inpaint_frames_target(n):
+    # tela serve inpaint (canvas present) only accepts canvas frame counts ≡ 5 (mod 17):
+    # 5, 22, 39, 56, ... (H3 video VAE temporal stride 16 + 1 anchor frame). Pick the nearest
+    # legal count; the caller trims or freeze-frames the canvas to match.
+    if n < 5:
+        return 5
+    target = 5 + 17 * int(round((n - 5) / 17.0))
+    if target != n and abs(target - n) >= 3:
+        print(f"tela: canvas has {n} frames — snapping to {target} (serve inpaint accepts 5+17k: 5, 22, 39, ...)")
+    return target
+
+
+
+def _match_frame_count(t, n):
+    """torch tensor [N,...] trimmed or padded (repeat last frame) to exactly n."""
+    have = int(t.shape[0])
+    if have == n:
+        return t
+    if have > n:
+        return t[:n]
+    import torch
+
+    return torch.cat([t, t[-1:].expand((n - have,) + tuple(t.shape[1:]))], dim=0)
+
+
+def _fit_canvas_file_frames(path, target, avail):
+    """Rewrite a canvas clip to exactly `target` frames: cut, or freeze-clone the last frame."""
+    fd, tmp = tempfile.mkstemp(suffix=".mp4", prefix="tela_fit_")
+    os.close(fd)
+    ff = _get_ffmpeg_exe()
+    pad = max(0, target - avail)
+    cmd = [ff, "-y", "-v", "error", "-i", path]
+    if pad:
+        cmd += ["-vf", f"tpad=stop_mode=clone:stop_frames={pad}"]
+    cmd += ["-frames:v", str(target), "-an", tmp]
+    proc = subprocess.run(cmd, capture_output=True)
+    if proc.returncode != 0 or not (os.path.isfile(tmp) and os.path.getsize(tmp) > 0):
+        raise RuntimeError(f"tela: fitting canvas to {target} frames failed: {proc.stderr.decode(errors='replace')[:200]}")
+    return tmp
+
+
 def _write_mp4(frames_u8, path, fps=24.0, crf="16"):
     """frames_u8: iterable of HxWx3 uint8 ndarray. Streams rawvideo into ffmpeg."""
     import numpy as np
@@ -347,7 +388,7 @@ class TelaVideoRender:
                 "prompt": ("STRING", {"multiline": True, "default": ""}),
                 "width": ("INT", {"default": 736, "min": 0, "max": 4096, "step": 8, "tooltip": "0 = inherit from canvas/latent"}),
                 "height": ("INT", {"default": 1024, "min": 0, "max": 4096, "step": 8, "tooltip": "0 = inherit from canvas/latent"}),
-                "frames": ("INT", {"default": 73, "min": -1, "max": 1024, "tooltip": "-1 = inherit canvas frame count"}),
+                "frames": ("INT", {"default": 73, "min": -1, "max": 1024, "tooltip": "0 or -1 = inherit canvas frame count"}),
                 "seed": ("INT", {"default": 0, "min": -1, "max": 0xFFFFFFFF}),
                 "audio": (["generate", "forced", "none"], {"default": "generate"}),
             },
@@ -430,16 +471,24 @@ class TelaVideoRender:
             canvas = nodes.VAEDecode().decode(vae=vae, samples=latent)[0]
         canvas_wh = None
         if canvas is not None:
+            avail = int(canvas.shape[0]) if canvas.dim() == 4 else 1
+            want = avail if (frames is None or int(frames) <= 0) else min(int(frames), avail)
+            canvas = _match_frame_count(canvas, _inpaint_frames_target(want))
             tmp, n, h, w = _image_tensor_to_temp_mp4(canvas, canvas_fps, "canvas")
+            frames = n  # exact quantized count serve received
             canvas_wh = (w, h)
             payload["canvas"] = _file_data_uri(tmp)
-            if frames is not None and int(frames) < 0:
-                frames = n
         elif canvas_path.strip():
             canvas_wh = None
-            payload["canvas"] = _file_data_uri(canvas_path.strip())
-            if frames is not None and int(frames) < 0:
-                frames = _count_video_frames(canvas_path.strip())
+            src = canvas_path.strip()
+            avail = _count_video_frames(src)
+            if avail > 0:
+                want = avail if (frames is None or int(frames) <= 0) else min(int(frames), avail)
+                target = _inpaint_frames_target(want)
+                if target != avail:
+                    src = _fit_canvas_file_frames(src, target, avail)
+                frames = target
+            payload["canvas"] = _file_data_uri(src)
 
         if facefix == "true" and not (mask is not None or mask_path.strip()):
             raise RuntimeError("tela facefix requires a mask (tensor input or mask_path)")
@@ -450,7 +499,15 @@ class TelaVideoRender:
                 rdr = imageio_ffmpeg.read_frames(canvas_path.strip())
                 _meta = next(rdr)
                 mask_wh = tuple(int(x) for x in _meta["size"])  # (w,h)
-            tmp = _mask_tensor_to_temp_mp4(mask, mask_wh or (0, 0), mask_invert == "true")
+            if mask_wh is None and int(width) > 0 and int(height) > 0:
+                mask_wh = (int(width), int(height))
+            if mask_wh is None:
+                raise RuntimeError("tela: mask has no target size — connect canvas/latent/canvas_path, or set width & height > 0")
+            if canvas_wh is None and not canvas_path.strip() and latent is None:
+                raise RuntimeError("tela: mask needs a canvas video — serve rule is `--mask requires --canvas`; wire your source frames into `canvas` (or use latent/canvas_path)")
+            if isinstance(frames, int) and int(frames) > 0:
+                mask = _match_frame_count(mask, int(frames))  # mask must be frame-aligned with the canvas
+            tmp = _mask_tensor_to_temp_mp4(mask, mask_wh, mask_invert == "true")
             payload["mask"] = _file_data_uri(tmp)
         elif mask_path.strip():
             payload["mask"] = _file_data_uri(mask_path.strip())
