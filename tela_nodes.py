@@ -248,6 +248,23 @@ def _png_bytes_to_tensor(png_bytes):
     return torch.from_numpy(arr)[None, ...]
 
 
+# tela serve hardcodes stage progress (encode 5-15, sample 18-85, decode 86-99,
+# apps/tela/serve/http.cpp relay_progress) — but measured wall time on our box runs
+# ~8% encode / 72% sampling / 20% decode (turbo8 512x288x38f: enc 0s dit 4.2s vae 1.4s;
+# canvas edit 25f: enc 2s sample 18s decode 4.7s). The raw numbers therefore hang at
+# 86% through decode and jump 0->15 on warm encodes. Remap to wall-clock fractions.
+_TELA_WALL_PTS = ((0, 0), (5, 3), (15, 8), (18, 10), (85, 80), (86, 82), (95, 94), (100, 100))
+
+
+def _tela_wall_pct(serve_pct):
+    pts = _TELA_WALL_PTS
+    for (s0, w0), (s1, w1) in zip(pts, pts[1:]):
+        if serve_pct <= s1:
+            span = (s1 - s0) or 1.0
+            return w0 + (serve_pct - s0) / span * (w1 - w0)
+    return 100.0
+
+
 # ---------------- tela edit extensions (canvas / mask / facefix) ----------------
 
 def _get_ffmpeg_exe():
@@ -608,31 +625,67 @@ class TelaVideoRender:
 
         job = _post_payload(base + "/v1/videos", payload)
         job_id = job["id"]
+        nsteps = int(steps) if steps and int(steps) > 0 else 0
+        pbar_total = nsteps + 1 if nsteps else 100
         pbar = None
         try:
             from comfy.utils import ProgressBar
-            pbar = ProgressBar(100)
+            pbar = ProgressBar(pbar_total)
         except Exception:
             pass
-        last_pct, last_stage = -1, ""
+        last_val, last_stage, last_step = -1, "", -1
+        t_queued = time.time()
+        last_qlog = -1
         while job.get("status") in ("queued", "in_progress"):
             time.sleep(float(poll_interval_s))
             job = _json_request(f"{base}/v1/videos/{job_id}", retry_budget_s=RETRY_BUDGET_S)
-            pct = job.get("progress")
+            if job.get("status") == "queued":
+                qsec = int(time.time() - t_queued)
+                if qsec >= 5 and qsec // 5 != last_qlog:
+                    print(f"tela job {job_id}: queued {qsec}s (serve is rendering another job)")
+                    last_qlog = qsec // 5
+                continue
+            waited = time.time() - t_queued
+            if waited > 10:
+                print(f"tela job {job_id}: started after {waited:.0f}s waiting in queue")
+                t_queued = time.time()
+            raw = job.get("progress")
             try:
-                pct = int(round(float(pct) * (100.0 if float(pct) <= 1.0 else 1.0)))
+                sp = int(float(raw) * (100.0 if float(raw) <= 1.0 else 1.0))
             except (TypeError, ValueError):
-                pct = None
-            stage = str(job.get("stage") or "")
-            if stage and stage != last_stage:
-                print(f"tela job {job_id}: {stage}" + (f" ({pct}%)" if pct is not None else ""))
-                last_stage = stage
-            if pbar is not None and pct is not None and pct >= last_pct:
-                try:
-                    pbar.update_absolute(pct, 100)
-                    last_pct = pct
-                except Exception:
-                    pbar = None
+                sp = None
+            if sp is not None:
+                if nsteps:
+                    # KSampler-style: one tick per step, final tick reserved for VAE decode.
+                    # serve maps sampling to progress 18..85 (apps/tela/serve/http.cpp).
+                    if sp < 16:
+                        stage, val = "encoding", 0
+                    elif sp < 86:
+                        stage = "sampling"
+                        val = max(0, min(nsteps, int((sp - 18) / 67.0 * nsteps)))
+                    else:
+                        stage, val = "decoding", nsteps + 1
+                else:
+                    stage = "encoding" if sp < 16 else "sampling" if sp < 86 else "decoding"
+                    val = int(round(_tela_wall_pct(sp)))
+                show_step = nsteps and stage == "sampling" and val != last_step
+                if stage != last_stage or show_step:
+                    suffix = f" step {val}/{nsteps}" if (nsteps and stage == "sampling") else f" ({sp}%)"
+                    print(f"tela job {job_id}: {stage}{suffix}")
+                    last_stage = stage
+                    if nsteps and stage == "sampling":
+                        last_step = val
+                if pbar is not None and val >= last_val:
+                    try:
+                        pbar.update_absolute(val, pbar_total)
+                        last_val = val
+                    except Exception:
+                        pbar = None
+        if pbar is not None:
+            try:
+                pbar.update_absolute(pbar_total, pbar_total)
+            except Exception:
+                pass
         if job.get("status") != "completed":
             if job.get("status") == "failed":
                 _delete_video_job(base, job_id)
