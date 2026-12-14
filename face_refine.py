@@ -22,11 +22,20 @@ except Exception:  # headless testing
 
 SCRFD_PATH = os.path.join(_MODELS, "facedetection", "scrfd_2.5g.onnx")
 GPEN_PATH = os.path.join(_MODELS, "facerestore_models", "GPEN-BFR-512.onnx")
+SWAPPER_PATH = os.path.join(_MODELS, "facerestore_models", "inswapper_128.onnx")
+ARCFACE_PATH = os.path.join(_MODELS, "facerestore_models", "arcface_w600k_r50.onnx")
 
-# ArcFace 112-pt 5-landmark template, scaled to GPEN's 512px aligned face.
+# ArcFace 112-pt 5-landmark template. facefusion (which exported these ONNXes) uses
+# 'arcface_112_v2' — NOT insightface's default; the mouth row differs by ~5px and
+# inswapper fakes visibly misfit if you use the wrong one.
 _ARCFACE_112 = np.array(
-    [[38.2946, 51.6963], [73.5318, 49.2463], [56.0, 68.5213],
-     [41.5493, 87.7736], [70.7272, 87.7736]], dtype=np.float32)
+    [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
+     [41.5493, 92.3655], [70.7299, 92.2041]], dtype=np.float32)
+# facefusion's inswapper target warp uses the distinct 'arcface_128' template
+# (same Y rows, narrower eye spread) — NOT arcface_112_v2 scaled up.
+_ARCFACE_128 = np.array(
+    [[46.2946, 51.6963], [81.5318, 51.5014], [64.0252, 71.7366],
+     [49.5493, 92.3655], [78.7299, 92.2041]], dtype=np.float32)
 _TMPL_512 = _ARCFACE_112 * (512.0 / 112.0)
 
 _DET_SESSIONS = {}
@@ -126,23 +135,28 @@ def _detect_rgb(rgb, det_size, thresh):
 _FEATHER_CACHE = {}
 
 
-def _feather_512():
-    if "m" not in _FEATHER_CACHE:
-        m = np.zeros((512, 512), np.uint8)
-        cv2.ellipse(m, (256, 285), (170, 185), 0, 0, 360, 255, -1)
-        m = cv2.GaussianBlur(m, (121, 121), 0)
-        _FEATHER_CACHE["m"] = m.astype(np.float32)[:, :, None] / 255.0
-    return _FEATHER_CACHE["m"]
+def _feather(size):
+    """Soft ellipse feather mask, scaled from the 512-space reference."""
+    if size not in _FEATHER_CACHE:
+        s = size / 512.0
+        m = np.zeros((size, size), np.uint8)
+        cv2.ellipse(m, (int(256 * s), int(285 * s)),
+                    (max(3, int(170 * s)), max(3, int(185 * s))), 0, 0, 360, 255, -1)
+        k = max(3, int(121 * s)) | 1
+        m = cv2.GaussianBlur(m, (k, k), 0)
+        _FEATHER_CACHE[size] = m.astype(np.float32)[:, :, None] / 255.0
+    return _FEATHER_CACHE[size]
 
 
 def _color_transfer(src, dst):
-    """Reinhard LAB transfer: pull dst's color stats onto src (kill GPEN's pink/orange drift)."""
+    """Mean-only LAB transfer: pull dst's color onto src (kills GPEN/inswapper drift).
+    Mean-only: matching std would flatten detail contrast on blurry sources."""
+    size = src.shape[0]
     s = cv2.cvtColor(src, cv2.COLOR_RGB2LAB).astype(np.float64)
     d = cv2.cvtColor(dst, cv2.COLOR_RGB2LAB).astype(np.float64)
-    core = _feather_512()[:, :, 0] > 0.9
+    core = _feather(size)[:, :, 0] > 0.9
     if core.sum() < 100:
-        core = np.ones((512, 512), bool)
-    # mean-only: matching std would flatten GPEN's detail contrast on blurry sources
+        core = np.ones((size, size), bool)
     for ch in (0, 1, 2):
         ms, md = s[:, :, ch][core].mean(), d[:, :, ch][core].mean()
         d[:, :, ch] = d[:, :, ch] - md + ms
@@ -162,7 +176,7 @@ def _restore_face(rgb_frame, kps, strength, model):
     out = _color_transfer(face, out)
     Minv = cv2.invertAffineTransform(M)
     out_full = cv2.warpAffine(out, Minv, (w, h))
-    m_full = cv2.warpAffine(_feather_512(), Minv, (w, h))[:, :, None]
+    m_full = cv2.warpAffine(_feather(512), Minv, (w, h))[:, :, None]
     # destination-side smoothing keeps the feather band proportional to the face's
     # real size in the frame (a fixed 512-space feather turns into a hard ring on tiny faces)
     sc = float(np.sqrt(abs(np.linalg.det(M[:2, :2])))) or 1.0
@@ -170,6 +184,72 @@ def _restore_face(rgb_frame, kps, strength, model):
     m_full = cv2.GaussianBlur(m_full, (0, 0), sig)[..., None]
     a = (m_full * float(strength)).clip(0, 1)
     rgb_frame[:] = rgb_frame * (1 - a) + out_full * a
+
+
+_SESSIONS = {}
+
+
+def _session(path):
+    if path not in _SESSIONS:
+        _SESSIONS[path] = ort.InferenceSession(path, providers=_providers())
+    return _SESSIONS[path]
+
+
+def _swapper():
+    return _session(SWAPPER_PATH)
+
+
+def compute_embedding(rgb_img):
+    """Largest face in the reference frame -> 512-d embedding for inswapper."""
+    model = _session(ARCFACE_PATH)
+    boxes, kps_all, _ = _detect_rgb(rgb_img, 640, 0.3)
+    if len(boxes) == 0:
+        return None
+    i = int(np.argmax([max(b[2] - b[0], b[3] - b[1]) for b in boxes]))
+    M, _ = cv2.estimateAffinePartial2D(kps_all[i], _ARCFACE_112)
+    crop = cv2.warpAffine(rgb_img, M, (112, 112), borderMode=cv2.BORDER_REFLECT)
+    blob = ((crop.astype(np.float32) - 127.5) / 127.5).transpose(2, 0, 1)[None]
+    return model.run(None, {model.get_inputs()[0].name: blob})[0].reshape(-1)
+
+
+_SWAPPER_W = [None]
+
+
+def _swapper_initializer():
+    """facefusion: inswapper wants embedding @ (last onnx initializer) / ||emb||."""
+    if _SWAPPER_W[0] is None:
+        import onnx
+        m = onnx.load(SWAPPER_PATH)
+        _SWAPPER_W[0] = onnx.numpy_helper.to_array(m.graph.initializer[-1]).astype(np.float32)
+    return _SWAPPER_W[0]
+
+
+def _swap_face(rgb_frame, kps, emb, strength, model):
+    """inswapper_128: target aligned face + source embedding -> identity-pasted face.
+    Exact facefusion face_swapper recipe: arcface_128 warp, RGB [0,1] (mean 0/std 1),
+    embedding @ last-onnx-initializer / ||emb||, output *255."""
+    h, w = rgb_frame.shape[:2]
+    M, _ = cv2.estimateAffinePartial2D(kps, _ARCFACE_128)
+    if M is None:
+        return 0
+    crop = cv2.warpAffine(rgb_frame, M, (128, 128), borderMode=cv2.BORDER_REFLECT)
+    blob = crop.astype(np.float32).transpose(2, 0, 1)[None] / 255.0
+    W = _swapper_initializer()
+    e = emb.reshape(1, -1) @ W
+    e = (e / np.linalg.norm(e)).astype(np.float32)
+    feeds = {i.name: a for i, a in zip(model.get_inputs(), [blob, e])}
+    fake = model.run(None, feeds)[0][0]
+    fake = (fake * 255.0).clip(0, 255).astype(np.uint8).transpose(1, 2, 0)
+    fake = _color_transfer(crop, fake)
+    Minv = cv2.invertAffineTransform(M)
+    out_full = cv2.warpAffine(fake, Minv, (w, h))
+    m_full = cv2.warpAffine(_feather(128), Minv, (w, h))[:, :, None]
+    sc = float(np.sqrt(abs(np.linalg.det(M[:2, :2])))) or 1.0
+    sig = max(0.6, min(6.0, 6.4 / sc))
+    m_full = cv2.GaussianBlur(m_full, (0, 0), sig)[..., None]
+    a = (m_full * float(strength)).clip(0, 1)
+    rgb_frame[:] = rgb_frame * (1 - a) + out_full * a
+    return 1
 
 
 class OSMFaceRefine:
@@ -236,5 +316,79 @@ class OSMFaceRefine:
         return (torch.stack(out_frames), total)  # noqa: F821
 
 
-NODE_CLASS_MAPPINGS = {"OSMFaceRefine": OSMFaceRefine}
-NODE_DISPLAY_NAME_MAPPINGS = {"OSMFaceRefine": "OSM Face Refine (GPEN)"}
+class OSMFaceSwap:
+    """Force one identity onto detected faces: SCRFD detect -> inswapper_128 swap.
+    Reference = an IMAGE (first frame's largest face). Optional MASK selects which
+    faces get the identity (white = swap); without mask, `select` decides."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "reference": ("IMAGE",),
+                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "det_size": ([320, 640, 960], {"default": 640}),
+                "select": (["all", "largest"], {"default": "all"}),
+                "min_face_px": ("INT", {"default": 8, "min": 4, "max": 1024}),
+                "max_faces": ("INT", {"default": 20, "min": 1, "max": 200}),
+                "det_thresh": ("FLOAT", {"default": 0.3, "min": 0.05, "max": 0.95, "step": 0.05}),
+            },
+            "optional": {
+                "mask": ("MASK",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "INT")
+    RETURN_NAMES = ("images", "faces_swapped")
+    FUNCTION = "run"
+    CATEGORY = "tela"
+
+    def run(self, images, reference, strength, det_size, select, min_face_px,
+            max_faces, det_thresh, mask=None):
+        for p, miss in ((SWAPPER_PATH, "inswapper_128"), (ARCFACE_PATH, "arcface_w600k_r50")):
+            if not os.path.exists(p):
+                raise FileNotFoundError(f"{miss} not found: {p}")
+        if strength <= 0:
+            return (images, 0)
+        ref = (reference[0].cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        emb = compute_embedding(ref)
+        if emb is None:
+            print("[OSMFaceSwap] no face found in reference — passthrough")
+            return (images, 0)
+        model = _swapper()
+        total = 0
+        out_frames = []
+        for b in range(images.shape[0]):
+            frame = (images[b].cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+            boxes, kps_all, scores = _detect_rgb(frame, int(det_size), float(det_thresh))
+            mask_b = None
+            if mask is not None:
+                mask_b = mask[min(b, mask.shape[0] - 1)].cpu().numpy()
+            order = np.argsort(-(boxes[:, 2] - boxes[:, 0])) if len(boxes) else []
+            n = 0
+            for idx in order:
+                bw, bh = boxes[idx][2] - boxes[idx][0], boxes[idx][3] - boxes[idx][1]
+                if min(bw, bh) < float(min_face_px):
+                    continue
+                if mask_b is not None:
+                    cx = int(np.clip((boxes[idx][0] + boxes[idx][2]) / 2, 0, mask_b.shape[1] - 1))
+                    cy = int(np.clip((boxes[idx][1] + boxes[idx][3]) / 2, 0, mask_b.shape[0] - 1))
+                    if float(mask_b[cy, cx]) < 0.5:
+                        continue
+                if _swap_face(frame, kps_all[idx], emb, strength, model):
+                    n += 1
+                if select == "largest":
+                    break
+                if n >= int(max_faces):
+                    break
+            total += n
+            out_frames.append(torch.from_numpy(frame.astype(np.float32) / 255.0))
+        return (torch.stack(out_frames), total)
+
+
+NODE_CLASS_MAPPINGS = {"OSMFaceRefine": OSMFaceRefine, "OSMFaceSwap": OSMFaceSwap}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "OSMFaceRefine": "OSM Face Refine (GPEN)",
+    "OSMFaceSwap": "OSM Face Swap (inswapper)",
+}
