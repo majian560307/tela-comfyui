@@ -551,9 +551,31 @@ class TelaVideoRender:
 
         job = _post_payload(base + "/v1/videos", payload)
         job_id = job["id"]
+        pbar = None
+        try:
+            from comfy.utils import ProgressBar
+            pbar = ProgressBar(100)
+        except Exception:
+            pass
+        last_pct, last_stage = -1, ""
         while job.get("status") in ("queued", "in_progress"):
             time.sleep(float(poll_interval_s))
             job = _json_request(f"{base}/v1/videos/{job_id}", retry_budget_s=RETRY_BUDGET_S)
+            pct = job.get("progress")
+            try:
+                pct = int(round(float(pct) * (100.0 if float(pct) <= 1.0 else 1.0)))
+            except (TypeError, ValueError):
+                pct = None
+            stage = str(job.get("stage") or "")
+            if stage and stage != last_stage:
+                print(f"tela job {job_id}: {stage}" + (f" ({pct}%)" if pct is not None else ""))
+                last_stage = stage
+            if pbar is not None and pct is not None and pct >= last_pct:
+                try:
+                    pbar.update_absolute(pct, 100)
+                    last_pct = pct
+                except Exception:
+                    pbar = None
         if job.get("status") != "completed":
             if job.get("status") == "failed":
                 _delete_video_job(base, job_id)
